@@ -281,7 +281,10 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        btStatus = TextView(this).apply { textSize = 12f }
+        btStatus = TextView(this).apply {
+            textSize = 12f
+            setOnClickListener { showLog() }
+        }
         val connectBtn = Button(this).apply {
             text = "BAĞLAN"
             textSize = 11f
@@ -526,6 +529,24 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun showLog() {
+        val t = hid.logText().ifEmpty { "Henüz kayıt yok" }
+        val tv = TextView(this).apply {
+            text = t
+            textSize = 12f
+            setPadding(dp(20), dp(8), dp(20), 0)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Bağlantı kaydı")
+            .setView(ScrollView(this).apply { addView(tv) })
+            .setPositiveButton("Kopyala") { _, _ ->
+                val c = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                c.setPrimaryClip(android.content.ClipData.newPlainText("kayit", t))
+            }
+            .setNegativeButton("Kapat", null)
+            .show()
+    }
+
     private fun showHelp() {
         val tv = TextView(this).apply {
             textSize = 14f
@@ -596,7 +617,7 @@ class MainActivity : Activity() {
                     pairing = false
                     makeDiscoverable()
                 }
-                tries < 15 -> waitAndShow(tries + 1)
+                tries < 40 -> waitAndShow(tries + 1)
                 else -> {
                     pairing = false
                     toast("HID kaydı olmadı. Bluetooth'u kapat-aç; telefon HID desteklemiyor olabilir.")
