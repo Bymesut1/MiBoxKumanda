@@ -20,6 +20,19 @@ class HidController private constructor(private val ctx: Context) {
     private var requestedAt = 0L
     private var registeredAt = 0L
 
+    private val lines = ArrayList<String>()
+
+    /** Tanı kaydı: durum yazısına dokununca görünür. */
+    fun log(m: String) {
+        synchronized(lines) {
+            val t = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+            lines.add("$t $m")
+            if (lines.size > 80) lines.removeAt(0)
+        }
+    }
+
+    fun logText(): String = synchronized(lines) { lines.joinToString("\n") }
+
     companion object {
         @Volatile
         private var instance: HidController? = null
@@ -100,6 +113,7 @@ class HidController private constructor(private val ctx: Context) {
     private val callback = object : BluetoothHidDevice.Callback() {
         override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
             this@HidController.registered = registered
+            log("HID kayıt durumu: $registered")
             if (!registered) { host = null; registeredAt = 0L }
             if (registered && pluggedDevice != null &&
                 hid?.getConnectionState(pluggedDevice) == BluetoothProfile.STATE_CONNECTED) host = pluggedDevice
@@ -116,6 +130,8 @@ class HidController private constructor(private val ctx: Context) {
         }
 
         override fun onConnectionStateChanged(device: BluetoothDevice, state: Int) {
+            val ad = listOf("KOPTU", "BAĞLANIYOR", "BAĞLANDI", "KESİLİYOR").getOrElse(state) { "$state" }
+            log("${nameOf(device)}: $ad")
             if (state == BluetoothProfile.STATE_CONNECTED) {
                 host = device
                 try {
@@ -147,12 +163,14 @@ class HidController private constructor(private val ctx: Context) {
         override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
             if (profile == BluetoothProfile.HID_DEVICE) {
                 val h = proxy as BluetoothHidDevice
+                log("HID servisi hazır")
                 hid = h
                 register(h)
             }
         }
 
         override fun onServiceDisconnected(profile: Int) {
+            log("HID servisi koptu")
             hid = null
             registered = false
             host = null
@@ -169,11 +187,15 @@ class HidController private constructor(private val ctx: Context) {
             BluetoothHidDevice.SUBCLASS1_COMBO, DESCRIPTOR
         )
         try {
-            if (!h.registerApp(sdp, null, null, exec, callback)) {
-                // Eski kayıt takılı kaldıysa temizle; bir sonraki denemede yeniden kaydolur.
+            val ok = h.registerApp(sdp, null, null, exec, callback)
+            log("HID kayıt isteği: $ok")
+            if (!ok) {
+                // Takılı kayıt: temizle, servisi bırak, sonraki denemede sıfırdan al.
                 h.unregisterApp()
+                reset()
             }
         } catch (e: Exception) {
+            log("Kayıt hatası: ${e.message}")
         }
     }
 
@@ -203,7 +225,6 @@ class HidController private constructor(private val ctx: Context) {
     fun stop() {
         try {
             hid?.unregisterApp()
-            hid?.let { adapter?.closeProfileProxy(BluetoothProfile.HID_DEVICE, it) }
         } catch (e: Exception) {
         }
         reset()
@@ -211,6 +232,10 @@ class HidController private constructor(private val ctx: Context) {
 
     /** Bluetooth kapanınca eski durumu sıfırla. */
     fun reset() {
+        try {
+            hid?.let { adapter?.closeProfileProxy(BluetoothProfile.HID_DEVICE, it) }
+        } catch (e: Exception) {
+        }
         hid = null
         host = null
         registered = false
@@ -236,6 +261,8 @@ class HidController private constructor(private val ctx: Context) {
     fun hostName(): String = host?.let { nameOf(it) } ?: ""
 
     fun connect(d: BluetoothDevice) {
+        // Başarısız olsa da servis bu cihazı tekrar denesin.
+        prefs.edit().putString("last_host", d.address).apply()
         val h = hid
         if (h == null || !registered) {
             pendingConnect = d
@@ -243,8 +270,9 @@ class HidController private constructor(private val ctx: Context) {
             return
         }
         try {
-            h.connect(d)
+            log("Bağlan isteği ${nameOf(d)}: ${h.connect(d)}")
         } catch (e: Exception) {
+            log("Bağlanma hatası: ${e.message}")
         }
     }
 
