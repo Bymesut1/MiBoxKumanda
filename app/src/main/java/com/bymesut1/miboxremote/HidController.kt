@@ -12,9 +12,21 @@ import java.util.concurrent.Executors
 
 /** Telefonu Bluetooth klavye + mouse + medya tuşu cihazı yapar. */
 @SuppressLint("MissingPermission")
-class HidController(private val ctx: Context, private val onChange: () -> Unit) {
+class HidController private constructor(private val ctx: Context) {
+
+    /** Ekran açıkken durum yazısını yenilemek için. */
+    @Volatile
+    var onChange: () -> Unit = {}
+    private var requestedAt = 0L
+    private var registeredAt = 0L
 
     companion object {
+        @Volatile
+        private var instance: HidController? = null
+        fun get(c: Context): HidController = instance ?: synchronized(this) {
+            instance ?: HidController(c.applicationContext).also { instance = it }
+        }
+
         const val SHIFT = 0x02
 
         private val DESC_INT = intArrayOf(
@@ -88,7 +100,9 @@ class HidController(private val ctx: Context, private val onChange: () -> Unit) 
     private val callback = object : BluetoothHidDevice.Callback() {
         override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
             this@HidController.registered = registered
-            if (registered && pluggedDevice != null) host = pluggedDevice
+            if (!registered) { host = null; registeredAt = 0L }
+            if (registered && pluggedDevice != null &&
+                hid?.getConnectionState(pluggedDevice) == BluetoothProfile.STATE_CONNECTED) host = pluggedDevice
             onChange()
             if (registered) {
                 val p = pendingConnect
@@ -147,28 +161,40 @@ class HidController(private val ctx: Context, private val onChange: () -> Unit) 
     }
 
     private fun register(h: BluetoothHidDevice) {
+        val now = System.currentTimeMillis()
+        if (now - registeredAt < 5000) return
+        registeredAt = now
         val sdp = BluetoothHidDeviceAppSdpSettings(
             "Mi Box Kumanda", "Telefon kumanda", "Mesut",
             BluetoothHidDevice.SUBCLASS1_COMBO, DESCRIPTOR
         )
         try {
-            h.registerApp(sdp, null, null, exec, callback)
+            if (!h.registerApp(sdp, null, null, exec, callback)) {
+                // Eski kayıt takılı kaldıysa temizle; bir sonraki denemede yeniden kaydolur.
+                h.unregisterApp()
+            }
         } catch (e: Exception) {
         }
     }
 
+    /** Servis bunu düzenli çağırır: profil, kayıt ve bağlantıyı ayakta tutar. */
     fun start() {
         val a = adapter ?: return
-        if (!a.isEnabled) return
-        hid?.let {
-            if (!registered) register(it)
-            return
-        }
         try {
-            val ok = a.getProfileProxy(ctx, listener, BluetoothProfile.HID_DEVICE)
-            if (!ok) {
-                unsupported = true
-                onChange()
+            if (!a.isEnabled) return
+            val h = hid
+            if (h == null) {
+                val now = System.currentTimeMillis()
+                if (now - requestedAt < 5000) return
+                requestedAt = now
+                if (!a.getProfileProxy(ctx, listener, BluetoothProfile.HID_DEVICE)) {
+                    unsupported = true
+                    onChange()
+                }
+            } else if (!registered) {
+                register(h)
+            } else if (host == null) {
+                reconnectLast()
             }
         } catch (e: Exception) {
         }
@@ -177,9 +203,20 @@ class HidController(private val ctx: Context, private val onChange: () -> Unit) 
     fun stop() {
         try {
             hid?.unregisterApp()
-            adapter?.closeProfileProxy(BluetoothProfile.HID_DEVICE, hid)
+            hid?.let { adapter?.closeProfileProxy(BluetoothProfile.HID_DEVICE, it) }
         } catch (e: Exception) {
         }
+        reset()
+    }
+
+    /** Bluetooth kapanınca eski durumu sıfırla. */
+    fun reset() {
+        hid = null
+        host = null
+        registered = false
+        requestedAt = 0L
+        registeredAt = 0L
+        onChange()
     }
 
     fun bondedList(): List<BluetoothDevice> =
@@ -216,7 +253,11 @@ class HidController(private val ctx: Context, private val onChange: () -> Unit) 
         val addr = prefs.getString("last_host", null) ?: return
         val d = bondedList().firstOrNull { it.address == addr } ?: return
         try {
-            hid?.connect(d)
+            val h = hid ?: return
+            when (h.getConnectionState(d)) {
+                BluetoothProfile.STATE_CONNECTED -> { host = d; onChange() }
+                BluetoothProfile.STATE_DISCONNECTED -> h.connect(d)
+            }
         } catch (e: Exception) {
         }
     }
