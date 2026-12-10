@@ -1,11 +1,15 @@
 package com.bymesut1.miboxremote
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Canvas
@@ -24,6 +28,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -164,6 +169,7 @@ class TouchPad(context: Context, private val hid: HidController) : View(context)
     }
 }
 
+@SuppressLint("MissingPermission")
 class MainActivity : Activity() {
 
     private lateinit var prefs: SharedPreferences
@@ -174,6 +180,15 @@ class MainActivity : Activity() {
     private var useBt = false
     private var editMode = false
     private var tab = 0
+    private var irProfile = 0
+    private var pendingScan = false
+    private var pendingBond: String? = null
+    private var receiverOn = false
+    private val foundList = ArrayList<BluetoothDevice>()
+    private val foundNames = ArrayList<String>()
+    private var scanAdapter: ArrayAdapter<String>? = null
+    private var scanDialog: AlertDialog? = null
+    private lateinit var irProfBtn: Button
 
     private lateinit var tabBtns: List<Button>
     private lateinit var pages: List<View>
@@ -194,7 +209,7 @@ class MainActivity : Activity() {
         MKey("left", "◀", 0x0B, 'k', 0x50),
         MKey("right", "▶", 0x0C, 'k', 0x4F),
         MKey("ok", "OK", 0x0D, 'k', 0x28),
-        MKey("apps", "UYGULAMA", -1, 'c', 0x40),
+        MKey("apps", "UYGULAMA", 0x04, 'c', 0x40),
         MKey("back", "GERİ", 0x07, 'c', 0x224),
         MKey("home", "ANA", 0x08, 'c', 0x223),
         MKey("netflix", "NETFLIX", -1, 'n', 0),
@@ -214,6 +229,7 @@ class MainActivity : Activity() {
         prefs = getSharedPreferences("mibox", Context.MODE_PRIVATE)
         irMgr = getSystemService(Context.CONSUMER_IR_SERVICE) as? ConsumerIrManager
         useBt = prefs.getBoolean("use_bt", false)
+        irProfile = prefs.getInt("ir_profile", 0)
         hid = HidController(this) { runOnUiThread { refreshBt() } }
 
         val root = LinearLayout(this).apply {
@@ -248,18 +264,25 @@ class MainActivity : Activity() {
         val visBtn = Button(this).apply {
             text = "GÖRÜNÜR YAP"
             textSize = 11f
-            setOnClickListener { makeDiscoverable() }
+            setOnClickListener { startPairing() }
         }
         btBar.addView(btStatus, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         btBar.addView(connectBtn)
         btBar.addView(visBtn)
         root.addView(btBar)
 
-        val pairBtn = Button(this).apply {
-            text = "TV'YE BAĞLA (Aksesuar modu)"
-            setOnClickListener { startPairing() }
+        val scanBtn = Button(this).apply {
+            text = "TV'Yİ TARA VE BAĞLAN"
+            setOnClickListener { startScan() }
         }
-        root.addView(pairBtn)
+        val helpBtn = Button(this).apply {
+            text = "YARDIM"
+            setOnClickListener { showHelp() }
+        }
+        val pairRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        pairRow.addView(scanBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f))
+        pairRow.addView(helpBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(pairRow)
 
         // Sayfalar
         val content = FrameLayout(this)
@@ -289,18 +312,181 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
-            if (pairing) startPairing() else hid.start()
+        val ok = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+        if (ok) {
+            when {
+                pendingScan -> { pendingScan = false; startScan() }
+                pairing -> startPairing()
+                else -> hid.start()
+            }
         } else {
             pairing = false
-            toast("Bluetooth izni gerekli")
+            pendingScan = false
+            toast("Bluetooth / konum izni gerekli")
         }
         refreshBt()
     }
 
     override fun onDestroy() {
+        try {
+            if (receiverOn) unregisterReceiver(btReceiver)
+            btAdapter()?.cancelDiscovery()
+        } catch (e: Exception) {
+        }
         hid.stop()
         super.onDestroy()
+    }
+
+    // ---------------- TV tarama / eşleştirme ----------------
+
+    private fun btAdapter(): BluetoothAdapter? =
+        (getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager)?.adapter
+
+    private fun hasScanPermission(): Boolean =
+        if (Build.VERSION.SDK_INT >= 31)
+            hasBtPermission() && checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
+        else
+            checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    @Suppress("DEPRECATION")
+    private fun intentDevice(i: Intent): BluetoothDevice? =
+        if (Build.VERSION.SDK_INT >= 33)
+            i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+        else
+            i.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
+
+    private val btReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context?, i: Intent?) {
+            if (i == null) return
+            val d = intentDevice(i) ?: return
+            when (i.action) {
+                BluetoothDevice.ACTION_FOUND -> {
+                    if (scanDialog?.isShowing == true) addFound(d, false)
+                }
+                BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
+                    if (d.address != pendingBond) return
+                    when (i.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)) {
+                        BluetoothDevice.BOND_BONDED -> {
+                            pendingBond = null
+                            toast("Eşleşti, bağlanılıyor…")
+                            handler.postDelayed({ hid.connect(d) }, 800)
+                        }
+                        BluetoothDevice.BOND_NONE -> {
+                            pendingBond = null
+                            toast("Eşleşme olmadı (TV reddetti veya süre doldu)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun registerBtReceiver() {
+        if (receiverOn) return
+        val f = IntentFilter().apply {
+            addAction(BluetoothDevice.ACTION_FOUND)
+            addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+        }
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(btReceiver, f, Context.RECEIVER_EXPORTED)
+        else registerReceiver(btReceiver, f)
+        receiverOn = true
+    }
+
+    private fun addFound(d: BluetoothDevice, bonded: Boolean) {
+        if (foundList.any { it.address == d.address }) return
+        foundList.add(d)
+        val n = hid.nameOf(d)
+        foundNames.add(if (bonded) "★ $n (eşleşmiş)" else n)
+        scanAdapter?.notifyDataSetChanged()
+    }
+
+    private fun startScan() {
+        useBt = true
+        prefs.edit().putBoolean("use_bt", true).apply()
+        refreshTop()
+        if (!hasScanPermission()) {
+            pendingScan = true
+            requestPermissions(
+                if (Build.VERSION.SDK_INT >= 31)
+                    arrayOf(
+                        Manifest.permission.BLUETOOTH_CONNECT,
+                        Manifest.permission.BLUETOOTH_ADVERTISE,
+                        Manifest.permission.BLUETOOTH_SCAN
+                    )
+                else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION),
+                3
+            )
+            return
+        }
+        val adapter = btAdapter()
+        if (adapter == null) {
+            toast("Bu telefonda Bluetooth yok")
+            return
+        }
+        if (!adapter.isEnabled) {
+            pendingScan = true
+            startActivityForResult(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), 2)
+            return
+        }
+        hid.start()
+        showScanDialog(adapter)
+    }
+
+    private fun showScanDialog(adapter: BluetoothAdapter) {
+        foundList.clear()
+        foundNames.clear()
+        for (d in hid.bondedList()) addFound(d, true)
+        val ad = ArrayAdapter(this, android.R.layout.simple_list_item_1, foundNames)
+        scanAdapter = ad
+        registerBtReceiver()
+        try {
+            if (adapter.isDiscovering) adapter.cancelDiscovery()
+            if (!adapter.startDiscovery()) toast("Tarama başlamadı. Konum/Bluetooth açık mı?")
+        } catch (e: Exception) {
+            toast("Tarama hatası: ${e.message}")
+        }
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Mi Box'ı seç (TV'de Aksesuar ekle ekranı açık olsun)")
+            .setAdapter(ad) { _, which -> onDevicePicked(foundList[which]) }
+            .setNegativeButton("Kapat", null)
+            .create()
+        dlg.setOnDismissListener {
+            try { adapter.cancelDiscovery() } catch (e: Exception) { }
+        }
+        scanDialog = dlg
+        dlg.show()
+    }
+
+    private fun onDevicePicked(d: BluetoothDevice) {
+        try { btAdapter()?.cancelDiscovery() } catch (e: Exception) { }
+        if (d.bondState == BluetoothDevice.BOND_BONDED) {
+            toast("Bağlanılıyor: ${hid.nameOf(d)}")
+            hid.connect(d)
+        } else {
+            pendingBond = d.address
+            toast("Eşleşme isteniyor. TV ekranındaki isteği onayla.")
+            val ok = try { d.createBond() } catch (e: Exception) { false }
+            if (!ok) toast("Eşleşme başlatılamadı")
+        }
+    }
+
+    private fun showHelp() {
+        val tv = TextView(this).apply {
+            textSize = 14f
+            setPadding(dp(20), dp(8), dp(20), 0)
+            text = "BLUETOOTH (mouse + klavye + kumanda)\n" +
+                "1) Mi Box'ta Ayarlar > Uzaktan kumandalar ve aksesuarlar > Aksesuar ekle ekranını aç.\n" +
+                "2) Burada TV'Yİ TARA VE BAĞLAN'a bas, listeden Mi Box'ı seç.\n" +
+                "3) TV'de eşleşme isteği çıkarsa onayla. Üstte ● Bağlı yazınca MOUSE / KLAVYE sekmelerini kullan.\n\n" +
+                "Neden TV'de telefon görünmüyor? Android TV'nin Aksesuar ekle listesi sadece kumanda, klavye, mouse, oyun kolu ve ses cihazlarını gösterir; telefon bu türde görünmez. Eşleşmeyi telefon başlatmalı.\n\n" +
+                "Hiç kumandan yoksa: TV'ye USB mouse tak veya Google TV uygulamasıyla (aynı Wi-Fi) Ayarlar'ı aç.\n\n" +
+                "IR: Mi Box S 1. nesilde IR alıcı yok (kumandası Bluetooth). IR sadece alıcısı olan modellerde çalışır. Telefonunda IR vericisi de olmalı. Çalışmazsa IR A/B profilini değiştir."
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Yardım")
+            .setView(ScrollView(this).apply { addView(tv) })
+            .setPositiveButton("Tamam", null)
+            .show()
     }
 
     // ---------------- Sekme yönetimi ----------------
@@ -316,14 +502,17 @@ class MainActivity : Activity() {
         transportBtn.text = if (useBt) "Gönderim: BLUETOOTH" else "Gönderim: IR"
         editBtn.visibility = if (useBt) View.GONE else View.VISIBLE
         editBtn.text = if (editMode) "Kod ayarla: AÇIK" else "Kod ayarla: kapalı"
+        irProfBtn.visibility = if (useBt) View.GONE else View.VISIBLE
+        irProfBtn.text = if (irProfile == 0) "IR: A (38k)" else "IR: B (36k)"
         btBar.visibility = if (tab != 0 || useBt) View.VISIBLE else View.GONE
         refreshBt()
     }
 
     private fun refreshBt() {
         btStatus.text = when {
+            hid.unsupported -> "✕ Bu telefon Bluetooth HID (klavye/mouse) desteklemiyor"
             hid.connected -> "● Bağlı: ${hid.hostName()}"
-            hid.registered -> "○ Hazır. TV'de Aksesuar ekle > bu telefonu seç"
+            hid.registered -> "○ Hazır. 'TV'Yİ TARA VE BAĞLAN'a bas, listeden Mi Box'ı seç"
             else -> "Bluetooth hazırlanıyor…"
         }
     }
@@ -377,7 +566,12 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 2 && resultCode == RESULT_OK) startPairing()
+        if (requestCode == 2 && resultCode == RESULT_OK) {
+            if (pendingScan) {
+                pendingScan = false
+                startScan()
+            } else startPairing()
+        }
     }
 
     private fun makeDiscoverable() {
@@ -394,7 +588,7 @@ class MainActivity : Activity() {
     private fun showBondedDialog() {
         val list = hid.bondedList()
         if (list.isEmpty()) {
-            toast("Eşleşmiş cihaz yok. Önce GÖRÜNÜR YAP ile TV'den eşleştir.")
+            toast("Eşleşmiş cihaz yok. Önce TV'Yİ TARA VE BAĞLAN'ı kullan.")
             return
         }
         val n = list.map { hid.nameOf(it) }.toTypedArray()
@@ -452,8 +646,17 @@ class MainActivity : Activity() {
                 refreshTop()
             }
         }
+        irProfBtn = Button(this).apply {
+            textSize = 12f
+            setOnClickListener {
+                irProfile = 1 - irProfile
+                prefs.edit().putInt("ir_profile", irProfile).apply()
+                refreshTop()
+            }
+        }
         ctl.addView(transportBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         ctl.addView(editBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        ctl.addView(irProfBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         col.addView(ctl)
 
         col.addView(row(keyButton(k("power")), keyButton(k("assist"))))
@@ -514,7 +717,7 @@ class MainActivity : Activity() {
             return
         }
         try {
-            m.transmit(IrEncoder.FREQ, IrEncoder.xiaomi(dev, func))
+            m.transmit(IrEncoder.freq(irProfile), IrEncoder.xiaomi(dev, func, irProfile))
         } catch (e: Exception) {
             toast("IR hatası: ${e.message}")
         }
