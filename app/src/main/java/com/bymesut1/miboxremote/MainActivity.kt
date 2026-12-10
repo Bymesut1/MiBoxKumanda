@@ -16,11 +16,15 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
-import android.hardware.ConsumerIrManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.net.Uri
+import android.provider.Settings
+import android.view.HapticFeedbackConstants
+import android.view.inputmethod.EditorInfo
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -39,8 +43,8 @@ import android.widget.Toast
 import kotlin.math.abs
 import kotlin.math.max
 
-/** kind: 'k' = klavye tuşu, 'c' = medya/sistem tuşu, 'n' = Bluetooth'ta yok */
-data class MKey(val id: String, val label: String, val ir: Int, val kind: Char, val code: Int)
+/** kind: 'k' = klavye tuşu, 'c' = medya/sistem tuşu */
+data class MKey(val id: String, val label: String, val kind: Char, val code: Int)
 
 /** Kırmızı güç simgesi çizen buton. */
 class PowerButton(context: Context) : Button(context) {
@@ -81,6 +85,33 @@ class TouchPad(context: Context, private val hid: HidController) : View(context)
     private var remY = 0f
     private var scrollAcc = 0f
 
+    private var selecting = false
+    private var dragged = false
+    var autoCopy = true
+    var held = 0
+
+    private val longPress = Runnable {
+        if (!moved && maxPtr == 1) {
+            selecting = true
+            dragged = false
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            hid.mouse(1, 0, 0, 0)
+        }
+    }
+
+    private fun endSelect() {
+        removeCallbacks(longPress)
+        if (!selecting) return
+        selecting = false
+        hid.mouse(0, 0, 0, 0)
+        if (autoCopy && dragged) {
+            postDelayed({
+                hid.key(0x06, 0x01) // Ctrl+C
+                Toast.makeText(context, "Kopyala gönderildi", Toast.LENGTH_SHORT).show()
+            }, 200)
+        }
+    }
+
     private val sens = 1.7f
     private val scrollStep = 28f
 
@@ -89,6 +120,7 @@ class TouchPad(context: Context, private val hid: HidController) : View(context)
         canvas.drawText("Dokunmatik alan", width / 2f, height / 2f - 10f, txt)
         canvas.drawText("1 parmak: imleç • dokun: sol tık", width / 2f, height / 2f + 40f, txt.apply { textSize = 28f })
         canvas.drawText("2 parmak: kaydır / dokun: sağ tık", width / 2f, height / 2f + 80f, txt)
+        canvas.drawText("Basılı tut + sürükle: metin seç", width / 2f, height / 2f + 120f, txt)
         txt.textSize = 38f
     }
 
@@ -119,9 +151,11 @@ class TouchPad(context: Context, private val hid: HidController) : View(context)
                 moved = false
                 maxPtr = 1
                 remX = 0f; remY = 0f; scrollAcc = 0f
+                postDelayed(longPress, 450)
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 maxPtr = max(maxPtr, e.pointerCount)
+                if (!selecting) removeCallbacks(longPress)
                 lx = avgX(e); ly = avgY(e)
                 scrollAcc = 0f
             }
@@ -133,8 +167,11 @@ class TouchPad(context: Context, private val hid: HidController) : View(context)
                 val y = avgY(e)
                 val dx = x - lx
                 val dy = y - ly
-                if (abs(x - downX) > 14 || abs(y - downY) > 14) moved = true
-                if (e.pointerCount >= 2) {
+                if (abs(x - downX) > 14 || abs(y - downY) > 14) {
+                    moved = true
+                    if (selecting) dragged = true else removeCallbacks(longPress)
+                }
+                if (e.pointerCount >= 2 && !selecting) {
                     scrollAcc += dy
                     while (scrollAcc >= scrollStep) {
                         hid.mouse(0, 0, 0, 1); scrollAcc -= scrollStep
@@ -143,8 +180,9 @@ class TouchPad(context: Context, private val hid: HidController) : View(context)
                         hid.mouse(0, 0, 0, -1); scrollAcc += scrollStep
                     }
                 } else {
-                    remX += dx * sens
-                    remY += dy * sens
+                    val speed = if (selecting) 1.0f else sens // seçerken daha hassas
+                    remX += dx * speed
+                    remY += dy * speed
                     var ix = remX.toInt()
                     var iy = remY.toInt()
                     remX -= ix
@@ -152,7 +190,7 @@ class TouchPad(context: Context, private val hid: HidController) : View(context)
                     while (ix != 0 || iy != 0) {
                         val cx = ix.coerceIn(-127, 127)
                         val cy = iy.coerceIn(-127, 127)
-                        hid.mouse(0, cx, cy, 0)
+                        hid.mouse(if (selecting) 1 else held, cx, cy, 0)
                         ix -= cx
                         iy -= cy
                     }
@@ -160,10 +198,13 @@ class TouchPad(context: Context, private val hid: HidController) : View(context)
                 lx = x; ly = y
             }
             MotionEvent.ACTION_UP -> {
-                if (!moved && e.eventTime - downT < 300) {
+                val wasSelecting = selecting
+                endSelect()
+                if (!wasSelecting && !moved && e.eventTime - downT < 300) {
                     hid.click(if (maxPtr >= 2) 2 else 1)
                 }
             }
+            MotionEvent.ACTION_CANCEL -> endSelect()
         }
         return true
     }
@@ -173,14 +214,10 @@ class TouchPad(context: Context, private val hid: HidController) : View(context)
 class MainActivity : Activity() {
 
     private lateinit var prefs: SharedPreferences
-    private var irMgr: ConsumerIrManager? = null
     private lateinit var hid: HidController
     private val handler = Handler(Looper.getMainLooper())
 
-    private var useBt = false
-    private var editMode = false
-    private var tab = 0
-    private var irProfile = 0
+    private lateinit var pad: TouchPad
     private var pendingScan = false
     private var pendingBond: String? = null
     private var receiverOn = false
@@ -188,34 +225,26 @@ class MainActivity : Activity() {
     private val foundNames = ArrayList<String>()
     private var scanAdapter: ArrayAdapter<String>? = null
     private var scanDialog: AlertDialog? = null
-    private lateinit var irProfBtn: Button
 
     private lateinit var tabBtns: List<Button>
     private lateinit var pages: List<View>
     private lateinit var btBar: LinearLayout
     private lateinit var btStatus: TextView
-    private lateinit var transportBtn: Button
-    private lateinit var editBtn: Button
-
-    private val irDevice = 0x86
     private val repeatIds = setOf("up", "down", "left", "right", "vup", "vdn")
 
-    // Xiaomi IR fonksiyon kodları: -1 = bilinmiyor (Kod ayarla ile tara)
     private val keys = listOf(
-        MKey("power", "", 0xCC, 'c', 0x30),
-        MKey("assist", "ASİSTAN", -1, 'c', 0x221),
-        MKey("up", "▲", 0x05, 'k', 0x52),
-        MKey("down", "▼", 0x06, 'k', 0x51),
-        MKey("left", "◀", 0x0B, 'k', 0x50),
-        MKey("right", "▶", 0x0C, 'k', 0x4F),
-        MKey("ok", "OK", 0x0D, 'k', 0x28),
-        MKey("apps", "UYGULAMA", 0x04, 'c', 0x40),
-        MKey("back", "GERİ", 0x07, 'c', 0x224),
-        MKey("home", "ANA", 0x08, 'c', 0x223),
-        MKey("netflix", "NETFLIX", -1, 'n', 0),
-        MKey("prime", "PRIME", -1, 'n', 0),
-        MKey("vup", "V+", 0x0E, 'c', 0xE9),
-        MKey("vdn", "V−", 0x0F, 'c', 0xEA)
+        MKey("power", "", 'c', 0x30),
+        MKey("assist", "ASİSTAN", 'c', 0x221),
+        MKey("up", "▲", 'k', 0x52),
+        MKey("down", "▼", 'k', 0x51),
+        MKey("left", "◀", 'k', 0x50),
+        MKey("right", "▶", 'k', 0x4F),
+        MKey("ok", "OK", 'k', 0x28),
+        MKey("apps", "UYGULAMA", 'c', 0x40),
+        MKey("back", "GERİ", 'c', 0x224),
+        MKey("home", "ANA", 'c', 0x223),
+        MKey("vup", "V+", 'c', 0xE9),
+        MKey("vdn", "V−", 'c', 0xEA)
     )
 
     private fun k(id: String) = keys.first { it.id == id }
@@ -227,10 +256,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("mibox", Context.MODE_PRIVATE)
-        irMgr = getSystemService(Context.CONSUMER_IR_SERVICE) as? ConsumerIrManager
-        useBt = prefs.getBoolean("use_bt", false)
-        irProfile = prefs.getInt("ir_profile", 0)
-        hid = HidController(this) { runOnUiThread { refreshBt() } }
+        hid = HidController.get(this)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -305,13 +331,46 @@ class MainActivity : Activity() {
                     Manifest.permission.BLUETOOTH_SCAN
                 ), 1
             )
-        } else {
-            hid.start()
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+            hasBtPermission()
+        ) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 4)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        hid.onChange = { runOnUiThread { refreshBt() } }
+        startHidService()
+        refreshBt()
+        askBattery()
+    }
+
+    private fun startHidService() {
+        if (!hasBtPermission()) return
+        try {
+            startForegroundService(Intent(this, HidService::class.java))
+        } catch (e: Exception) {
+        }
+    }
+
+    /** Pil tasarrufu arka planda bağlantıyı kesmesin (bir kez sorar). */
+    @SuppressLint("BatteryLife")
+    private fun askBattery() {
+        if (!hasBtPermission() || prefs.getBoolean("asked_battery", false)) return
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (pm.isIgnoringBatteryOptimizations(packageName)) return
+        prefs.edit().putBoolean("asked_battery", true).apply()
+        try {
+            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+        } catch (e: Exception) {
         }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 4) return
+        startHidService()
         val ok = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
         if (ok) {
             when {
@@ -333,7 +392,7 @@ class MainActivity : Activity() {
             btAdapter()?.cancelDiscovery()
         } catch (e: Exception) {
         }
-        hid.stop()
+        hid.onChange = {}
         super.onDestroy()
     }
 
@@ -401,9 +460,6 @@ class MainActivity : Activity() {
     }
 
     private fun startScan() {
-        useBt = true
-        prefs.edit().putBoolean("use_bt", true).apply()
-        refreshTop()
         if (!hasScanPermission()) {
             pendingScan = true
             requestPermissions(
@@ -479,8 +535,7 @@ class MainActivity : Activity() {
                 "2) Burada TV'Yİ TARA VE BAĞLAN'a bas, listeden Mi Box'ı seç.\n" +
                 "3) TV'de eşleşme isteği çıkarsa onayla. Üstte ● Bağlı yazınca MOUSE / KLAVYE sekmelerini kullan.\n\n" +
                 "Neden TV'de telefon görünmüyor? Android TV'nin Aksesuar ekle listesi sadece kumanda, klavye, mouse, oyun kolu ve ses cihazlarını gösterir; telefon bu türde görünmez. Eşleşmeyi telefon başlatmalı.\n\n" +
-                "Hiç kumandan yoksa: TV'ye USB mouse tak veya Google TV uygulamasıyla (aynı Wi-Fi) Ayarlar'ı aç.\n\n" +
-                "IR: Mi Box S 1. nesilde IR alıcı yok (kumandası Bluetooth). IR sadece alıcısı olan modellerde çalışır. Telefonunda IR vericisi de olmalı. Çalışmazsa IR A/B profilini değiştir."
+                "Hiç kumandan yoksa: TV'ye USB mouse tak veya Google TV uygulamasıyla (aynı Wi-Fi) Ayarlar'ı aç.\n\n"
         }
         AlertDialog.Builder(this)
             .setTitle("Yardım")
@@ -495,16 +550,6 @@ class MainActivity : Activity() {
         tab = i
         pages.forEachIndexed { idx, v -> v.visibility = if (idx == i) View.VISIBLE else View.GONE }
         tabBtns.forEachIndexed { idx, b -> b.alpha = if (idx == i) 1f else 0.5f }
-        refreshTop()
-    }
-
-    private fun refreshTop() {
-        transportBtn.text = if (useBt) "Gönderim: BLUETOOTH" else "Gönderim: IR"
-        editBtn.visibility = if (useBt) View.GONE else View.VISIBLE
-        editBtn.text = if (editMode) "Kod ayarla: AÇIK" else "Kod ayarla: kapalı"
-        irProfBtn.visibility = if (useBt) View.GONE else View.VISIBLE
-        irProfBtn.text = if (irProfile == 0) "IR: A (38k)" else "IR: B (36k)"
-        btBar.visibility = if (tab != 0 || useBt) View.VISIBLE else View.GONE
         refreshBt()
     }
 
@@ -526,9 +571,6 @@ class MainActivity : Activity() {
     /** İzin > Bluetooth aç > HID kaydı > görünür yap */
     private fun startPairing() {
         pairing = true
-        useBt = true
-        prefs.edit().putBoolean("use_bt", true).apply()
-        refreshTop()
         if (!hasBtPermission()) {
             requestPermissions(
                 arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE), 1
@@ -630,41 +672,11 @@ class MainActivity : Activity() {
             setPadding(0, dp(6), 0, dp(6))
         }
 
-        val ctl = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        transportBtn = Button(this).apply {
-            textSize = 12f
-            setOnClickListener {
-                useBt = !useBt
-                prefs.edit().putBoolean("use_bt", useBt).apply()
-                refreshTop()
-            }
-        }
-        editBtn = Button(this).apply {
-            textSize = 12f
-            setOnClickListener {
-                editMode = !editMode
-                refreshTop()
-            }
-        }
-        irProfBtn = Button(this).apply {
-            textSize = 12f
-            setOnClickListener {
-                irProfile = 1 - irProfile
-                prefs.edit().putInt("ir_profile", irProfile).apply()
-                refreshTop()
-            }
-        }
-        ctl.addView(transportBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        ctl.addView(editBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        ctl.addView(irProfBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        col.addView(ctl)
-
         col.addView(row(keyButton(k("power")), keyButton(k("assist"))))
         col.addView(row(spacer(), keyButton(k("up")), spacer()))
         col.addView(row(keyButton(k("left")), keyButton(k("ok")), keyButton(k("right"))))
         col.addView(row(spacer(), keyButton(k("down")), spacer()))
         col.addView(row(keyButton(k("apps")), keyButton(k("back")), keyButton(k("home"))))
-        col.addView(row(keyButton(k("netflix")), keyButton(k("prime"))))
         col.addView(row(keyButton(k("vup")), keyButton(k("vdn"))))
 
         return ScrollView(this).apply { addView(col) }
@@ -677,20 +689,16 @@ class MainActivity : Activity() {
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     v.isPressed = true
-                    if (editMode && !useBt) {
-                        openIrDialog(key)
-                    } else {
-                        send(key)
-                        if (key.id in repeatIds) {
-                            val r = object : Runnable {
-                                override fun run() {
-                                    send(key)
-                                    handler.postDelayed(this, 130)
-                                }
+                    send(key)
+                    if (key.id in repeatIds) {
+                        val r = object : Runnable {
+                            override fun run() {
+                                send(key)
+                                handler.postDelayed(this, 130)
                             }
-                            repeater = r
-                            handler.postDelayed(r, 450)
                         }
+                        repeater = r
+                        handler.postDelayed(r, 450)
                     }
                     true
                 }
@@ -705,144 +713,12 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun irFunc(key: MKey): Int = prefs.getInt("ir2_${key.id}", key.ir)
-
-    /** Güç tuşu farklı cihaz adresi kullanır. */
-    private fun devOf(key: MKey) = if (key.id == "power") 0x3C else irDevice
-
-    private fun transmitIr(func: Int, dev: Int) {
-        val m = irMgr
-        if (m == null || !m.hasIrEmitter()) {
-            toast("Bu telefonda IR vericisi yok")
+    private fun send(key: MKey) {
+        if (!hid.connected) {
+            toast("Bluetooth bağlı değil")
             return
         }
-        try {
-            m.transmit(IrEncoder.freq(irProfile), IrEncoder.xiaomi(dev, func, irProfile))
-        } catch (e: Exception) {
-            toast("IR hatası: ${e.message}")
-        }
-    }
-
-    private fun send(key: MKey) {
-        if (useBt) {
-            if (!hid.connected) {
-                toast("Bluetooth bağlı değil")
-                return
-            }
-            when (key.kind) {
-                'k' -> hid.key(key.code)
-                'c' -> hid.consumer(key.code)
-                else -> toast("${key.label} Bluetooth'ta yok, IR kullan")
-            }
-        } else {
-            val f = irFunc(key)
-            if (f < 0) {
-                toast("${key.label.ifEmpty { key.id }} için IR kodu yok. Kod ayarla ile tara.")
-                return
-            }
-            transmitIr(f, devOf(key))
-        }
-    }
-
-    // ---------------- IR kod ayarlama / tarama ----------------
-
-    private fun parseNum(s: String): Int {
-        val t = s.trim()
-        val v = if (t.startsWith("0x", true)) t.substring(2).toIntOrNull(16) else t.toIntOrNull()
-        return v?.coerceIn(0, 255) ?: -1
-    }
-
-    private fun openIrDialog(key: MKey) {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), 0)
-        }
-        val info = TextView(this).apply {
-            textSize = 12f
-            text = "Xiaomi IR fonksiyon kodu (örn. 0x44 veya 68).\nTara: kodları sırayla dener. Mi Box tepki verince Dur'a bas, gerekirse ◀ ile geri dön, sonra Kaydet."
-        }
-        val cur0 = irFunc(key).let { if (it < 0) 0 else it }
-        val edit = EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            setText("0x%02X".format(cur0))
-        }
-        val prev = Button(this).apply { text = "◀" }
-        val next = Button(this).apply { text = "▶" }
-        val scan = Button(this).apply { text = "TARA" }
-        val test = Button(this).apply { text = "GÖNDER" }
-        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        for (b in listOf(prev, next, scan, test)) {
-            btnRow.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        }
-        box.addView(info)
-        box.addView(edit)
-        box.addView(btnRow)
-
-        var cur = cur0
-        var scanning = false
-        val scanRunnable = object : Runnable {
-            override fun run() {
-                if (!scanning) return
-                if (cur >= 255) {
-                    scanning = false
-                    scan.text = "TARA"
-                    return
-                }
-                cur++
-                edit.setText("0x%02X".format(cur))
-                transmitIr(cur, devOf(key))
-                handler.postDelayed(this, 700)
-            }
-        }
-
-        fun stopScan() {
-            scanning = false
-            handler.removeCallbacks(scanRunnable)
-            scan.text = "TARA"
-        }
-
-        fun setCode(n: Int) {
-            cur = n.coerceIn(0, 255)
-            edit.setText("0x%02X".format(cur))
-            transmitIr(cur, devOf(key))
-        }
-
-        prev.setOnClickListener { stopScan(); setCode(cur - 1) }
-        next.setOnClickListener { stopScan(); setCode(cur + 1) }
-        test.setOnClickListener {
-            stopScan()
-            val n = parseNum(edit.text.toString())
-            if (n >= 0) {
-                cur = n
-                transmitIr(n, devOf(key))
-            } else toast("Kod anlaşılamadı")
-        }
-        scan.setOnClickListener {
-            if (scanning) {
-                stopScan()
-            } else {
-                val n = parseNum(edit.text.toString())
-                if (n >= 0) cur = n
-                scanning = true
-                scan.text = "DUR"
-                handler.post(scanRunnable)
-            }
-        }
-
-        val d = AlertDialog.Builder(this)
-            .setTitle("IR kodu: ${key.label.ifEmpty { "GÜÇ" }}")
-            .setView(box)
-            .setPositiveButton("Kaydet") { _, _ ->
-                val n = parseNum(edit.text.toString())
-                if (n >= 0) {
-                    prefs.edit().putInt("ir2_${key.id}", n).apply()
-                    toast("Kaydedildi: 0x%02X".format(n))
-                } else toast("Kod anlaşılamadı")
-            }
-            .setNegativeButton("Kapat", null)
-            .create()
-        d.setOnDismissListener { stopScan() }
-        d.show()
+        if (key.kind == 'k') hid.key(key.code) else hid.consumer(key.code)
     }
 
     // ---------------- Sekme 2: Mouse ----------------
@@ -853,7 +729,8 @@ class MainActivity : Activity() {
             setPadding(0, dp(6), 0, dp(6))
         }
 
-        val pad = TouchPad(this, hid)
+        pad = TouchPad(this, hid)
+        pad.autoCopy = prefs.getBoolean("auto_copy", true)
         col.addView(pad, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         val left = Button(this).apply { text = "SOL TIK" }
@@ -868,6 +745,23 @@ class MainActivity : Activity() {
         repeatWheel(down, -1)
         col.addView(row(up, down))
 
+        fun combo(label: String, usage: Int) = Button(this).apply {
+            text = label
+            textSize = 12f
+            setOnClickListener { hid.key(usage, 0x01) }
+        }
+        col.addView(row(combo("TÜMÜNÜ SEÇ", 0x04), combo("KOPYALA", 0x06), combo("YAPIŞTIR", 0x19)))
+
+        val auto = Button(this).apply { textSize = 12f }
+        fun label() { auto.text = "Seçince otomatik kopyala: " + if (pad.autoCopy) "AÇIK" else "KAPALI" }
+        label()
+        auto.setOnClickListener {
+            pad.autoCopy = !pad.autoCopy
+            prefs.edit().putBoolean("auto_copy", pad.autoCopy).apply()
+            label()
+        }
+        col.addView(auto)
+
         return col
     }
 
@@ -877,10 +771,12 @@ class MainActivity : Activity() {
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     v.isPressed = true
+                    pad.held = bit
                     hid.mouse(bit, 0, 0, 0)
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     v.isPressed = false
+                    pad.held = 0
                     hid.mouse(0, 0, 0, 0)
                 }
             }
@@ -923,6 +819,11 @@ class MainActivity : Activity() {
             setOnClickListener { hid.key(usage) }
         }
 
+    /** Yazılan kelimeyi TV'de aratır (Enter). */
+    private fun search() {
+        if (!hid.connected) toast("Bluetooth bağlı değil") else hid.key(0x28)
+    }
+
     private fun buildKeyboardPage(): View {
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -937,12 +838,13 @@ class MainActivity : Activity() {
 
         val edit = EditText(this).apply {
             hint = "Buraya yaz…"
-            minLines = 3
-            gravity = Gravity.TOP
             inputType = InputType.TYPE_CLASS_TEXT or
-                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                 InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
                 InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setOnEditorActionListener { _, action, _ ->
+                if (action == EditorInfo.IME_ACTION_SEARCH) { search(); true } else false
+            }
             addTextChangedListener(object : TextWatcher {
                 override fun afterTextChanged(s: Editable?) {}
                 override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
@@ -955,6 +857,12 @@ class MainActivity : Activity() {
             })
         }
         col.addView(edit, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        col.addView(Button(this).apply {
+            text = "🔍 ARA"
+            textSize = 18f
+            setOnClickListener { search() }
+        })
 
         val clear = Button(this).apply {
             text = "KUTUYU TEMİZLE (göndermez)"
