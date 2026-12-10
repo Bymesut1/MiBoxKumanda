@@ -52,6 +52,7 @@ class HidService : Service() {
                 startForeground(1, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
             else startForeground(1, notification())
         } catch (e: Exception) {
+            hid.log("Arka plan servisi açılamadı: ${e.message}")
             stopSelf()
             return START_NOT_STICKY
         }
