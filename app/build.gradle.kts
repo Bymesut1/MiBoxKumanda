@@ -11,8 +11,8 @@ android {
         applicationId = "com.bymesut1.miboxremote"
         minSdk = 28
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
     }
 
     buildTypes {
