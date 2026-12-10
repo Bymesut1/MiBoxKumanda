@@ -187,20 +187,20 @@ class MainActivity : Activity() {
 
     // Xiaomi IR fonksiyon kodları: -1 = bilinmiyor (Kod ayarla ile tara)
     private val keys = listOf(
-        MKey("power", "", 0x1A, 'c', 0x30),
+        MKey("power", "", 0xCC, 'c', 0x30),
         MKey("assist", "ASİSTAN", -1, 'c', 0x221),
-        MKey("up", "▲", 0x44, 'k', 0x52),
-        MKey("down", "▼", 0x1D, 'k', 0x51),
-        MKey("left", "◀", 0x1C, 'k', 0x50),
-        MKey("right", "▶", 0x48, 'k', 0x4F),
-        MKey("ok", "OK", 0x5C, 'k', 0x28),
+        MKey("up", "▲", 0x05, 'k', 0x52),
+        MKey("down", "▼", 0x06, 'k', 0x51),
+        MKey("left", "◀", 0x0B, 'k', 0x50),
+        MKey("right", "▶", 0x0C, 'k', 0x4F),
+        MKey("ok", "OK", 0x0D, 'k', 0x28),
         MKey("apps", "UYGULAMA", -1, 'c', 0x40),
-        MKey("back", "GERİ", 0x06, 'c', 0x224),
-        MKey("home", "ANA", 0x16, 'c', 0x223),
+        MKey("back", "GERİ", 0x07, 'c', 0x224),
+        MKey("home", "ANA", 0x08, 'c', 0x223),
         MKey("netflix", "NETFLIX", -1, 'n', 0),
         MKey("prime", "PRIME", -1, 'n', 0),
-        MKey("vup", "V+", 0x59, 'c', 0xE9),
-        MKey("vdn", "V−", 0x05, 'c', 0xEA)
+        MKey("vup", "V+", 0x0E, 'c', 0xE9),
+        MKey("vdn", "V−", 0x0F, 'c', 0xEA)
     )
 
     private fun k(id: String) = keys.first { it.id == id }
@@ -255,6 +255,12 @@ class MainActivity : Activity() {
         btBar.addView(visBtn)
         root.addView(btBar)
 
+        val pairBtn = Button(this).apply {
+            text = "TV'YE BAĞLA (Aksesuar modu)"
+            setOnClickListener { startPairing() }
+        }
+        root.addView(pairBtn)
+
         // Sayfalar
         val content = FrameLayout(this)
         pages = listOf(buildRemotePage(), buildMousePage(), buildKeyboardPage())
@@ -284,8 +290,9 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
-            hid.start()
+            if (pairing) startPairing() else hid.start()
         } else {
+            pairing = false
             toast("Bluetooth izni gerekli")
         }
         refreshBt()
@@ -319,6 +326,58 @@ class MainActivity : Activity() {
             hid.registered -> "○ Hazır. TV'de Aksesuar ekle > bu telefonu seç"
             else -> "Bluetooth hazırlanıyor…"
         }
+    }
+
+    private var pairing = false
+
+    private fun hasBtPermission() = Build.VERSION.SDK_INT < 31 ||
+        listOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE)
+            .all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+
+    /** İzin > Bluetooth aç > HID kaydı > görünür yap */
+    private fun startPairing() {
+        pairing = true
+        useBt = true
+        prefs.edit().putBoolean("use_bt", true).apply()
+        refreshTop()
+        if (!hasBtPermission()) {
+            requestPermissions(
+                arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE), 1
+            )
+            return
+        }
+        val adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager)?.adapter
+        if (adapter == null) {
+            toast("Bu telefonda Bluetooth yok")
+            return
+        }
+        if (!adapter.isEnabled) {
+            startActivityForResult(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), 2)
+            return
+        }
+        hid.start()
+        waitAndShow(0)
+    }
+
+    private fun waitAndShow(tries: Int) {
+        handler.postDelayed({
+            when {
+                hid.registered -> {
+                    pairing = false
+                    makeDiscoverable()
+                }
+                tries < 15 -> waitAndShow(tries + 1)
+                else -> {
+                    pairing = false
+                    toast("HID kaydı olmadı. Bluetooth'u kapat-aç; telefon HID desteklemiyor olabilir.")
+                }
+            }
+        }, 300)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 2 && resultCode == RESULT_OK) startPairing()
     }
 
     private fun makeDiscoverable() {
@@ -443,16 +502,19 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun irFunc(key: MKey): Int = prefs.getInt("ir_${key.id}", key.ir)
+    private fun irFunc(key: MKey): Int = prefs.getInt("ir2_${key.id}", key.ir)
 
-    private fun transmitIr(func: Int) {
+    /** Güç tuşu farklı cihaz adresi kullanır. */
+    private fun devOf(key: MKey) = if (key.id == "power") 0x3C else irDevice
+
+    private fun transmitIr(func: Int, dev: Int) {
         val m = irMgr
         if (m == null || !m.hasIrEmitter()) {
             toast("Bu telefonda IR vericisi yok")
             return
         }
         try {
-            m.transmit(36000, IrEncoder.xiaomi(irDevice, func))
+            m.transmit(IrEncoder.FREQ, IrEncoder.xiaomi(dev, func))
         } catch (e: Exception) {
             toast("IR hatası: ${e.message}")
         }
@@ -475,7 +537,7 @@ class MainActivity : Activity() {
                 toast("${key.label.ifEmpty { key.id }} için IR kodu yok. Kod ayarla ile tara.")
                 return
             }
-            transmitIr(f)
+            transmitIr(f, devOf(key))
         }
     }
 
@@ -525,7 +587,7 @@ class MainActivity : Activity() {
                 }
                 cur++
                 edit.setText("0x%02X".format(cur))
-                transmitIr(cur)
+                transmitIr(cur, devOf(key))
                 handler.postDelayed(this, 700)
             }
         }
@@ -539,7 +601,7 @@ class MainActivity : Activity() {
         fun setCode(n: Int) {
             cur = n.coerceIn(0, 255)
             edit.setText("0x%02X".format(cur))
-            transmitIr(cur)
+            transmitIr(cur, devOf(key))
         }
 
         prev.setOnClickListener { stopScan(); setCode(cur - 1) }
@@ -549,7 +611,7 @@ class MainActivity : Activity() {
             val n = parseNum(edit.text.toString())
             if (n >= 0) {
                 cur = n
-                transmitIr(n)
+                transmitIr(n, devOf(key))
             } else toast("Kod anlaşılamadı")
         }
         scan.setOnClickListener {
@@ -570,7 +632,7 @@ class MainActivity : Activity() {
             .setPositiveButton("Kaydet") { _, _ ->
                 val n = parseNum(edit.text.toString())
                 if (n >= 0) {
-                    prefs.edit().putInt("ir_${key.id}", n).apply()
+                    prefs.edit().putInt("ir2_${key.id}", n).apply()
                     toast("Kaydedildi: 0x%02X".format(n))
                 } else toast("Kod anlaşılamadı")
             }
@@ -683,7 +745,7 @@ class MainActivity : Activity() {
                 override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                     if (s == null) return
-                    if (!hid.connected) return
+                    if (!hid.connected || tag == "clearing") return
                     repeat(before) { hid.key(0x2A) }
                     for (i in start until start + count) hid.typeChar(s[i])
                 }
@@ -698,6 +760,7 @@ class MainActivity : Activity() {
                 // kutuyu boşalt: silme tuşu göndermemek için önce bağlantıyı yok sayıyoruz
                 edit.tag = "clearing"
                 edit.setText("")
+                edit.tag = null
             }
         }
         col.addView(clear)
