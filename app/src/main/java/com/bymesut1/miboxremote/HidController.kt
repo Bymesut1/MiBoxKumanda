@@ -63,7 +63,17 @@ class HidController(private val ctx: Context, private val onChange: () -> Unit) 
     private val adapter: BluetoothAdapter? =
         (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
 
+    private val prefs = ctx.getSharedPreferences("mibox", Context.MODE_PRIVATE)
+
     private var hid: BluetoothHidDevice? = null
+
+    @Volatile
+    private var pendingConnect: BluetoothDevice? = null
+
+    /** Telefon Bluetooth HID aygıt profilini desteklemiyorsa true. */
+    @Volatile
+    var unsupported = false
+        private set
 
     @Volatile
     var host: BluetoothDevice? = null
@@ -78,16 +88,44 @@ class HidController(private val ctx: Context, private val onChange: () -> Unit) 
     private val callback = object : BluetoothHidDevice.Callback() {
         override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
             this@HidController.registered = registered
+            if (registered && pluggedDevice != null) host = pluggedDevice
             onChange()
+            if (registered) {
+                val p = pendingConnect
+                pendingConnect = null
+                if (p != null) {
+                    try { hid?.connect(p) } catch (e: Exception) { }
+                } else if (host == null) {
+                    reconnectLast()
+                }
+            }
         }
 
         override fun onConnectionStateChanged(device: BluetoothDevice, state: Int) {
             if (state == BluetoothProfile.STATE_CONNECTED) {
                 host = device
+                try {
+                    prefs.edit().putString("last_host", device.address).apply()
+                } catch (e: Exception) { }
             } else if (state == BluetoothProfile.STATE_DISCONNECTED && device == host) {
                 host = null
             }
             onChange()
+        }
+
+        // TV bazı sürümlerde rapor ister; cevap vermezsek bağlantı kopabiliyor.
+        override fun onGetReport(device: BluetoothDevice, type: Byte, id: Byte, bufferSize: Int) {
+            val data = when (id.toInt()) {
+                1 -> ByteArray(8)
+                2 -> ByteArray(4)
+                3 -> ByteArray(2)
+                else -> ByteArray(0)
+            }
+            try { hid?.replyReport(device, type, id, data) } catch (e: Exception) { }
+        }
+
+        override fun onSetReport(device: BluetoothDevice, type: Byte, id: Byte, data: ByteArray) {
+            try { hid?.reportError(device, BluetoothHidDevice.ERROR_RSP_SUCCESS) } catch (e: Exception) { }
         }
     }
 
@@ -127,7 +165,11 @@ class HidController(private val ctx: Context, private val onChange: () -> Unit) 
             return
         }
         try {
-            a.getProfileProxy(ctx, listener, BluetoothProfile.HID_DEVICE)
+            val ok = a.getProfileProxy(ctx, listener, BluetoothProfile.HID_DEVICE)
+            if (!ok) {
+                unsupported = true
+                onChange()
+            }
         } catch (e: Exception) {
         }
     }
@@ -157,6 +199,22 @@ class HidController(private val ctx: Context, private val onChange: () -> Unit) 
     fun hostName(): String = host?.let { nameOf(it) } ?: ""
 
     fun connect(d: BluetoothDevice) {
+        val h = hid
+        if (h == null || !registered) {
+            pendingConnect = d
+            start()
+            return
+        }
+        try {
+            h.connect(d)
+        } catch (e: Exception) {
+        }
+    }
+
+    /** Son bağlanılan TV'ye otomatik tekrar bağlan. */
+    fun reconnectLast() {
+        val addr = prefs.getString("last_host", null) ?: return
+        val d = bondedList().firstOrNull { it.address == addr } ?: return
         try {
             hid?.connect(d)
         } catch (e: Exception) {
