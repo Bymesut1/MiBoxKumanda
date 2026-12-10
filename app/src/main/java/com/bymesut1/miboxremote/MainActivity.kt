@@ -547,7 +547,6 @@ class MainActivity : Activity() {
     // ---------------- Sekme yönetimi ----------------
 
     private fun showTab(i: Int) {
-        tab = i
         pages.forEachIndexed { idx, v -> v.visibility = if (idx == i) View.VISIBLE else View.GONE }
         tabBtns.forEachIndexed { idx, b -> b.alpha = if (idx == i) 1f else 0.5f }
         refreshBt()
