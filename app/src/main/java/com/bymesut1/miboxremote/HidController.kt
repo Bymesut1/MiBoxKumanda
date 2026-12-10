@@ -180,20 +180,22 @@ class HidController private constructor(private val ctx: Context) {
 
     private fun register(h: BluetoothHidDevice) {
         val now = System.currentTimeMillis()
-        if (now - registeredAt < 5000) return
+        if (registeredAt != 0L) {
+            if (now - registeredAt < 15000) return // cevap bekleniyor
+            log("15 sn cevap yok, sıfırlanıyor")
+            try { h.unregisterApp() } catch (e: Exception) { }
+            reset()
+            return
+        }
         registeredAt = now
         val sdp = BluetoothHidDeviceAppSdpSettings(
             "Mi Box Kumanda", "Telefon kumanda", "Mesut",
             BluetoothHidDevice.SUBCLASS1_COMBO, DESCRIPTOR
         )
         try {
-            val ok = h.registerApp(sdp, null, null, exec, callback)
-            log("HID kayıt isteği: $ok")
-            if (!ok) {
-                // Takılı kayıt: temizle, servisi bırak, sonraki denemede sıfırdan al.
-                h.unregisterApp()
-                reset()
-            }
+            // Bazı telefonlar (MIUI) başarılı kayıtta da false döndürüyor.
+            // Sonucu sadece onAppStatusChanged belirler.
+            log("HID kayıt isteği: ${h.registerApp(sdp, null, null, exec, callback)}")
         } catch (e: Exception) {
             log("Kayıt hatası: ${e.message}")
         }
