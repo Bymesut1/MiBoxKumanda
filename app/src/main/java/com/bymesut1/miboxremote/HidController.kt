@@ -96,11 +96,7 @@ class HidController(private val ctx: Context, private val onChange: () -> Unit) 
             if (profile == BluetoothProfile.HID_DEVICE) {
                 val h = proxy as BluetoothHidDevice
                 hid = h
-                val sdp = BluetoothHidDeviceAppSdpSettings(
-                    "Mi Box Kumanda", "Telefon kumanda", "Mesut",
-                    BluetoothHidDevice.SUBCLASS1_COMBO, DESCRIPTOR
-                )
-                h.registerApp(sdp, null, null, exec, callback)
+                register(h)
             }
         }
 
@@ -112,9 +108,24 @@ class HidController(private val ctx: Context, private val onChange: () -> Unit) 
         }
     }
 
+    private fun register(h: BluetoothHidDevice) {
+        val sdp = BluetoothHidDeviceAppSdpSettings(
+            "Mi Box Kumanda", "Telefon kumanda", "Mesut",
+            BluetoothHidDevice.SUBCLASS1_COMBO, DESCRIPTOR
+        )
+        try {
+            h.registerApp(sdp, null, null, exec, callback)
+        } catch (e: Exception) {
+        }
+    }
+
     fun start() {
         val a = adapter ?: return
         if (!a.isEnabled) return
+        hid?.let {
+            if (!registered) register(it)
+            return
+        }
         try {
             a.getProfileProxy(ctx, listener, BluetoothProfile.HID_DEVICE)
         } catch (e: Exception) {
